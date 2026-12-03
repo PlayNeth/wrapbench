@@ -17,13 +17,15 @@
 // interfaces, the way games of the era did, so the same .exe measures whichever ddraw.dll
 // sits next to it.
 //
-//   wrapbench [-s seconds] [-w width] [-h height] [-bpp 16|32] [-vsync] [-only name,name...]
+//   wrapbench [-s seconds] [-w width] [-h height] [-bpp 16|32] [-vsync] [-repeat n] [-only name,name...]
 //
-// Each test runs fullscreen (exclusive mode, a flip chain) for `seconds` (default 10) after a
-// two-second warm-up, with an on-screen frame counter drawn through the API under test (Blt
-// colour fills for the 2D tests, transformed triangles for the 3D ones, so every wrapper pays
-// the same for it). Esc skips a test, Q stops. The results are appended to wrapbench.txt next
-// to the .exe, with the ddraw.dll that was loaded, and shown when it ends.
+// Each test runs fullscreen (exclusive mode, a flip chain; 2d-window in a window) for
+// `seconds` (default 10) after a two-second warm-up, with an on-screen frame counter drawn
+// through the API under test (Blt colour fills for the 2D tests, transformed triangles for the
+// 3D ones, so every wrapper pays the same for it). With -repeat every test runs n times, the
+// tests taking turns, and the run with the median average is reported with all the runs'
+// averages. Esc skips a test, Q stops. The results are appended to wrapbench.txt next to the
+// .exe, with the ddraw.dll that was loaded, and shown when it ends.
 #define WIN32_LEAN_AND_MEAN
 #define INITGUID
 #include <windows.h>
@@ -42,7 +44,7 @@
 
 namespace {
 
-constexpr char kVersion[] = "1.0.2";
+constexpr char kVersion[] = "1.1.0";
 
 // ---------------------------------------------------------------- settings and results
 
@@ -50,6 +52,7 @@ struct Settings {
     double seconds = 10.0;
     int w = 640, h = 480, bpp = 16;
     bool vsync = false;
+    int repeat = 1;
     std::vector<std::string> only;
 } g_set;
 
@@ -73,6 +76,73 @@ void Out(const char* fmt, ...) {
     g_summary += "\n";
 }
 
+// Each test's outcome in each round (-repeat), printed in the tests' order at the end.
+struct Outcome {
+    bool ok = false;
+    double avg = 0.0;
+    std::string line;  // the results line as one run gives it
+    std::string head, note, what;  // (its parts: the figures; the notes; what the test does)
+};
+struct TestResults {
+    int number;
+    std::string name;
+    std::vector<Outcome> runs;
+};
+std::vector<TestResults> g_results;
+
+void Record(int number, const char* name, const Outcome& o) {
+    for (TestResults& r : g_results)
+        if (r.number == number) {
+            r.runs.push_back(o);
+            return;
+        }
+    g_results.push_back({number, name, {o}});
+}
+
+// A test that couldn't run (set-up failed, every frame failed, skipped at once).
+void Failed(int number, const char* name, const char* fmt, ...) {
+    char b[1024];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(b, sizeof(b), fmt, a);
+    va_end(a);
+    Outcome o;
+    o.line = b;
+    Record(number, name, o);
+}
+
+// The results, test by test: one run's line as it is; with several, the run whose average is
+// the median (the lower of the two middle ones for an even count), and every run's average in
+// the order run. A test that failed in any round shows its first failure.
+void PrintResults() {
+    std::sort(g_results.begin(), g_results.end(), [](const TestResults& a, const TestResults& b) { return a.number < b.number; });
+    for (const TestResults& r : g_results) {
+        const Outcome* bad = nullptr;
+        for (const Outcome& o : r.runs)
+            if (!o.ok && !bad) bad = &o;
+        if (bad || r.runs.size() == 1) {
+            Out("%s", (bad ? bad : &r.runs[0])->line.c_str());
+            continue;
+        }
+        std::vector<const Outcome*> order;
+        for (const Outcome& o : r.runs) order.push_back(&o);
+        std::sort(order.begin(), order.end(), [](const Outcome* a, const Outcome* b) { return a->avg < b->avg; });
+        const Outcome& mid = *order[(order.size() - 1) / 2];
+        std::string runs = "  (" + std::to_string(r.runs.size()) + " runs, averages";
+        double lo = 1e30, hi = 0.0;
+        for (const Outcome& o : r.runs) {
+            char v[32];
+            snprintf(v, sizeof(v), " %.1f", o.avg);
+            runs += v;
+            lo = std::min(lo, o.avg), hi = std::max(hi, o.avg);
+        }
+        char spread[48];
+        snprintf(spread, sizeof(spread), ": %.1f%% apart)", lo > 0.0 ? 100.0 * (hi - lo) / lo : 0.0);
+        runs += spread;
+        Out("%s%s%s   %s", mid.head.c_str(), mid.note.c_str(), runs.c_str(), mid.what.c_str());
+    }
+}
+
 // The first setup step that failed, for the results ("why").
 std::string g_why;
 bool Ok(const char* step, HRESULT hr) {
@@ -84,6 +154,9 @@ bool Ok(const char* step, HRESULT hr) {
     }
     return false;
 }
+
+// What the tests read (d3d7-lock), kept so that the reading isn't optimized away.
+volatile uint32_t g_sink;
 
 // A drawing call of a frame that failed: the test stops and says which (Run).
 bool g_frameFailed = false;
@@ -287,12 +360,12 @@ void Run(int number, const char* name, const char* what, Loop& l) {
         }
     }
     if (failed && times.empty()) {
-        if (FAILED(flipHr)) Out("%02d %-12s FAILED (Flip: 0x%08lx)   %s", number, name, static_cast<unsigned long>(flipHr), what);
-        else Out("%02d %-12s FAILED (%s)   %s", number, name, g_why.empty() ? "a call of the frame failed" : g_why.c_str(), what);
+        if (FAILED(flipHr)) Failed(number, name, "%02d %-14s FAILED (Flip: 0x%08lx)   %s", number, name, static_cast<unsigned long>(flipHr), what);
+        else Failed(number, name, "%02d %-14s FAILED (%s)   %s", number, name, g_why.empty() ? "a call of the frame failed" : g_why.c_str(), what);
         return;
     }
     if (times.empty()) {
-        Out("%02d %-12s skipped", number, name);
+        Failed(number, name, "%02d %-14s skipped", number, name);
         return;
     }
     double sum = 0.0;
@@ -359,9 +432,17 @@ void Run(int number, const char* name, const char* what, Loop& l) {
     std::string note = failed ? "  (stopped: " + (g_why.empty() ? std::string("error") : g_why) + ")" : g_skip ? "  (skipped)" : "";
     if (vsyncForced) note += "  (Flip refused DDFLIP_NOVSYNC: flipped with vsync)";
     if (coarseHere) note += "  (the clock moved in steps: median and 1% low over runs of frames)";
-    Out("%02d %-12s %8.1f fps avg  %8.1f median  %8.1f 1%% low  %7.2f ms worst  %6zu frames%s   %s", number, name,
-        double(times.size()) / sum, 1.0 / median, slowFrames / slowTime, 1000.0 * worst, times.size(), note.c_str(),
-        what);
+    Outcome o;
+    o.ok = true;
+    o.avg = double(times.size()) / sum;
+    char head[256];
+    snprintf(head, sizeof(head), "%02d %-14s %8.1f fps avg  %8.1f median  %8.1f 1%% low  %7.2f ms worst  %6zu frames", number,
+             name, o.avg, 1.0 / median, slowFrames / slowTime, 1000.0 * worst, times.size());
+    o.head = head;
+    o.note = note;
+    o.what = what;
+    o.line = o.head + o.note + "   " + o.what;
+    Record(number, name, o);
 }
 
 DWORD FlipFlags() { return DDFLIP_WAIT | (g_set.vsync ? 0 : DDFLIP_NOVSYNC); }
@@ -476,11 +557,14 @@ struct DD7 {
     IDirectDrawSurface7* back = nullptr;
     IDirectDrawSurface7* z = nullptr;
     IDirectDrawPalette* pal = nullptr;
+    IDirectDrawClipper* clip = nullptr;  // windowed: the primary's, on the window
+    bool windowed = false;
     DDPIXELFORMAT pf = {};
     std::vector<IDirectDrawSurface7*> owned;  // the test's own surfaces: released before the object
     ~DD7() {
         for (IDirectDrawSurface7* s : owned) s->Release();
         if (pal) pal->Release();
+        if (clip) clip->Release();
         if (z) z->Release();
         if (back) back->Release();
         if (primary) primary->Release();
@@ -492,6 +576,7 @@ struct DD7 {
     }
     bool Open(int bpp, bool threeD) {
         if (!Ok("DirectDrawCreateEx", DirectDrawCreateEx(nullptr, reinterpret_cast<void**>(&dd), IID_IDirectDraw7, nullptr))) return false;
+        if (bpp == 0) return OpenWindowed();
         if (!Ok("SetCooperativeLevel", dd->SetCooperativeLevel(g_hwnd, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN | DDSCL_FPUSETUP))) return false;
         if (!Ok("SetDisplayMode", dd->SetDisplayMode(g_set.w, g_set.h, bpp, 0, 0))) return false;
         DDSURFACEDESC2 d = {};
@@ -527,6 +612,38 @@ struct DD7 {
                 return false;
         }
         return true;
+    }
+    // Windowed, as a game in a window (or one a wrapper puts in a window): the desktop's mode
+    // and format, the primary with a clipper on the window, the frames drawn into an
+    // offscreen surface of the window's size and blitted onto the primary (Present).
+    bool OpenWindowed() {
+        windowed = true;
+        if (!Ok("SetCooperativeLevel", dd->SetCooperativeLevel(g_hwnd, DDSCL_NORMAL))) return false;
+        DDSURFACEDESC2 d = {};
+        d.dwSize = sizeof(d);
+        d.dwFlags = DDSD_CAPS;
+        d.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
+        if (!Ok("CreateSurface(primary)", dd->CreateSurface(&d, &primary, nullptr))) return false;
+        if (!Ok("CreateClipper", dd->CreateClipper(0, &clip, nullptr)) || !Ok("SetHWnd", clip->SetHWnd(0, g_hwnd)) ||
+            !Ok("SetClipper", primary->SetClipper(clip)))
+            return false;
+        pf.dwSize = sizeof(pf);
+        primary->GetPixelFormat(&pf);
+        d = {};
+        d.dwSize = sizeof(d);
+        d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+        d.dwWidth = g_set.w;
+        d.dwHeight = g_set.h;
+        d.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN;
+        return Ok("CreateSurface(back buffer)", dd->CreateSurface(&d, &back, nullptr));
+    }
+    // The frame onto the window (windowed; vsync: after waiting for the vertical blank).
+    HRESULT Present() {
+        if (g_set.vsync) dd->WaitForVerticalBlank(DDWAITVB_BLOCKBEGIN, nullptr);
+        RECT r;
+        GetClientRect(g_hwnd, &r);
+        MapWindowPoints(g_hwnd, nullptr, reinterpret_cast<POINT*>(&r), 2);
+        return primary->Blt(&r, back, nullptr, DDBLT_WAIT, nullptr);
     }
     // A colour of the screen's format from 8-bit RGB (8-bit: the palette's black or white).
     DWORD Color(int r, int g, int b) const {
@@ -618,13 +735,14 @@ void Test2D(int number, const char* name, int bpp, const char* what,
     g_why.clear();
     DD7 d;
     if (!d.Open(bpp, false) || (setup && !setup(d))) {
-        Out("%02d %-12s FAILED to set up %dx%dx%d (%s)   %s", number, name, g_set.w, g_set.h, bpp, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
+        if (bpp) Failed(number, name, "%02d %-14s FAILED to set up %dx%dx%d (%s)   %s", number, name, g_set.w, g_set.h, bpp, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
+        else Failed(number, name, "%02d %-14s FAILED to set up a %dx%d window (%s)   %s", number, name, g_set.w, g_set.h, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
         return;
     }
     Loop l;
     l.frame = [&](int f, double t) { return body(d, f, t); };
     l.counter = [&](const std::vector<Rc>& r) { d.Counter2D(r); };
-    l.flip = [&] { return FlipChain(d.primary); };
+    l.flip = [&] { return d.windowed ? d.Present() : FlipChain(d.primary); };
     Run(number, name, what, l);
 }
 
@@ -753,6 +871,17 @@ void Tests2D() {
            },
            makeSprite);
     sprite = nullptr;  // (released with its DirectDraw object)
+
+    // A game in a window: each frame drawn into an offscreen surface and blitted onto the
+    // primary through a clipper (the desktop's mode and format: bpp 0).
+    Test2D(14, "2d-window", 0, "windowed: clear + 500 colour-keyed sprites into an offscreen surface, Blt onto the primary through a clipper, a frame",
+           [&](DD7& d, int, double t) {
+               d.Fill(RECT{0, 0, W, H}, d.Color(40, 20, 20));
+               sprites(d, 500, t);
+               return true;
+           },
+           makeSprite);
+    sprite = nullptr;
 }
 
 // ---------------------------------------------------------------- Direct3D 7
@@ -853,7 +982,7 @@ void Test3D7(int number, const char* name, const char* what, const std::function
     g_why.clear();
     D3D7Ctx c;
     if (!c.Open() || (setup && !setup(c))) {
-        Out("%02d %-12s FAILED to set up Direct3D 7 (%s)   %s", number, name, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
+        Failed(number, name, "%02d %-14s FAILED to set up Direct3D 7 (%s)   %s", number, name, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
         return;
     }
     std::string full = std::string(what) + " (" + c.kind + " device)";
@@ -967,6 +1096,204 @@ void TestsD3D7() {
                     c.dev->SetRenderState(D3DRENDERSTATE_SRCBLEND, (i & 16) ? D3DBLEND_ONE : D3DBLEND_SRCALPHA);
                     c.dev->SetRenderState(D3DRENDERSTATE_DESTBLEND, (i & 16) ? D3DBLEND_ONE : D3DBLEND_INVSRCALPHA);
                     Ck("DrawPrimitive", c.dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, D3DFVF_VERTEX, quad, 4, 0));
+                }
+            });
+
+    // The 3D frame read back and written to by the CPU before it is shown, as games that drew
+    // their HUD, or an effect, in software over their 3D did (Lock of the back buffer between
+    // EndScene and Flip): every 8th pixel of every 8th row read, a 200x24 bar written.
+    Test3D7(15, "d3d7-lock", "the spheres, then the back buffer locked: read across it, a 200x24 bar written into it", nullptr,
+            [&](D3D7Ctx& c, int f, double t) {
+                spheres(c, t, nullptr);
+                Ck("EndScene", c.dev->EndScene());
+                DDSURFACEDESC2 sd = {};
+                sd.dwSize = sizeof(sd);
+                const HRESULT hr = c.d.back->Lock(nullptr, &sd, DDLOCK_WAIT, nullptr);
+                Ck("Lock (back buffer)", hr);
+                if (SUCCEEDED(hr)) {
+                    const int bytes = int(sd.ddpfPixelFormat.dwRGBBitCount / 8);
+                    uint32_t sum = 0;
+                    for (int y = 0; y < H; y += 8) {
+                        const uint8_t* row = static_cast<const uint8_t*>(sd.lpSurface) + y * sd.lPitch;
+                        for (int x = 0; x < W; x += 8) sum += row[x * bytes];
+                    }
+                    g_sink += sum;
+                    for (int y = H - 40; y < H - 16 && y >= 0; y++) {
+                        uint8_t* row = static_cast<uint8_t*>(sd.lpSurface) + y * sd.lPitch;
+                        for (int x = std::max(0, W - 220); x < W - 20; x++)
+                            memset(row + x * bytes, (x + y + f) & 0xFF, bytes);
+                    }
+                    c.d.back->Unlock(nullptr);
+                }
+                Ck("BeginScene", c.dev->BeginScene());  // (the counter's)
+            });
+
+    // Textures rewritten every frame, as a video or an animated surface drawn through
+    // Direct3D: four 256x256 textures in video memory, each locked and filled, then drawn
+    // over a quarter of the screen.
+    IDirectDrawSurface7* moving[4] = {};
+    std::vector<uint16_t> pattern(512);
+    for (int i = 0; i < 512; i++) pattern[i] = uint16_t(((i & 31) << 11) | (((i * 3) & 63) << 5) | ((i >> 3) & 31));
+    Test3D7(16, "d3d7-texupload", "four 256x256 textures locked and rewritten, then drawn over the screen, a frame",
+            [&](D3D7Ctx& c) {
+                for (int k = 0; k < 4; k++) {
+                    DDSURFACEDESC2 d = {};
+                    d.dwSize = sizeof(d);
+                    d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+                    d.dwWidth = d.dwHeight = 256;
+                    d.ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_VIDEOMEMORY;
+                    Rgb565(&d.ddpfPixelFormat);
+                    if (!Ok("CreateSurface(texture)", c.d.dd->CreateSurface(&d, &moving[k], nullptr))) return false;
+                    c.owned.push_back(moving[k]);
+                }
+                return true;
+            },
+            [&](D3D7Ctx& c, int f, double) {
+                for (int k = 0; k < 4; k++) {
+                    DDSURFACEDESC2 sd = {};
+                    sd.dwSize = sizeof(sd);
+                    const HRESULT hr = moving[k]->Lock(nullptr, &sd, DDLOCK_WAIT | DDLOCK_WRITEONLY | DDLOCK_DISCARDCONTENTS, nullptr);
+                    Ck("Lock (texture)", hr);
+                    if (FAILED(hr)) continue;
+                    for (int y = 0; y < 256; y++)
+                        memcpy(static_cast<uint8_t*>(sd.lpSurface) + y * sd.lPitch, pattern.data() + ((y * 3 + f * 2 + k * 64) & 255), 512);
+                    moving[k]->Unlock(nullptr);
+                }
+                c.Begin(0xFF000000);
+                c.dev->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
+                c.dev->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
+                for (int k = 0; k < 4; k++) {
+                    const float x0 = float((k & 1) * W / 2), y0 = float((k >> 1) * H / 2), x1 = x0 + W / 2, y1 = y0 + H / 2;
+                    D3DTLVERTEX q[4] = {};
+                    const float xy[4][2] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1}};
+                    for (int j = 0; j < 4; j++) {
+                        q[j].sx = xy[j][0], q[j].sy = xy[j][1], q[j].sz = 0.5f, q[j].rhw = 1.0f;
+                        q[j].color = 0xFFFFFFFF, q[j].specular = 0xFF000000;
+                        q[j].tu = float(j & 1), q[j].tv = float(j >> 1);
+                    }
+                    c.dev->SetTexture(0, moving[k]);
+                    Ck("DrawPrimitive", c.dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, q, 4, 0));
+                }
+            });
+
+    // More lights than Direct3D 9's fixed pipeline lights at once: the spheres with 12.
+    snprintf(what, sizeof(what), "the spheres lit by 12 lights (2 of d3d7-mesh's and 10 point lights around them)");
+    Test3D7(18, "d3d7-lights", what,
+            [&](D3D7Ctx& c) {
+                for (int i = 2; i < 12; i++) {
+                    D3DLIGHT7 l = {};
+                    l.dltType = D3DLIGHT_POINT;
+                    const float a = float(i) * 0.6283f;
+                    l.dvPosition = {3.0f * cosf(a), 2.0f * sinf(a), 3.0f};
+                    l.dcvDiffuse = {0.15f + 0.05f * (i % 3), 0.12f, 0.1f + 0.04f * (i % 4), 1.0f};
+                    l.dvRange = 20.0f;
+                    l.dvAttenuation0 = 1.0f;
+                    if (!Ok("SetLight", c.dev->SetLight(i, &l)) || !Ok("LightEnable", c.dev->LightEnable(i, TRUE))) return false;
+                }
+                return true;
+            },
+            [&](D3D7Ctx& c, int, double t) { spheres(c, t, nullptr); });
+
+    // Colour-keyed textures (COLORKEYENABLE), as DirectX 5-7 games drew trees, sprites and
+    // fences: 2000 keyed 32x32 quads a frame, 100 a DrawPrimitive.
+    IDirectDrawSurface7* keyed = nullptr;
+    std::vector<D3DTLVERTEX> kq(600);
+    Angle keyX[100], keyY[100];
+    for (int k = 0; k < 100; k++) keyX[k] = Angle(k * 0.083), keyY[k] = Angle(k * 0.061);
+    Test3D7(19, "d3d7-colorkey", "2000 colour-keyed 32x32 quads (COLORKEYENABLE), 100 a DrawPrimitive",
+            [&](D3D7Ctx& c) {
+                DDSURFACEDESC2 d = {};
+                d.dwSize = sizeof(d);
+                d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_CKSRCBLT;
+                d.dwWidth = d.dwHeight = 64;
+                d.ddsCaps.dwCaps = DDSCAPS_TEXTURE;
+                d.ddsCaps.dwCaps2 = DDSCAPS2_TEXTUREMANAGE;
+                d.ddckCKSrcBlt = {0, 0};
+                Rgb565(&d.ddpfPixelFormat);
+                if (!Ok("CreateSurface(keyed texture)", c.d.dd->CreateSurface(&d, &keyed, nullptr))) return false;
+                c.owned.push_back(keyed);
+                DDSURFACEDESC2 l = {};
+                l.dwSize = sizeof(l);
+                if (!Ok("Lock (texture)", keyed->Lock(nullptr, &l, DDLOCK_WAIT | DDLOCK_WRITEONLY, nullptr))) return false;
+                for (int y = 0; y < 64; y++) {
+                    uint16_t* row = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(l.lpSurface) + y * l.lPitch);
+                    for (int x = 0; x < 64; x++) {
+                        const float dx = (x - 31.5f) / 32.0f, dy = (y - 31.5f) / 32.0f;
+                        const bool in = dx * dx + dy * dy < 1.0f && ((x / 8 + y / 8) & 1 || dx * dx + dy * dy < 0.5f);
+                        row[x] = in ? uint16_t(0x07E0 | (x >> 1) << 11 | (y >> 1)) : 0;  // (the key: 0)
+                    }
+                }
+                keyed->Unlock(nullptr);
+                return true;
+            },
+            [&](D3D7Ctx& c, int, double t) {
+                c.Begin(0xFF203020);
+                c.dev->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
+                c.dev->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
+                c.dev->SetRenderState(D3DRENDERSTATE_COLORKEYENABLE, TRUE);
+                c.dev->SetTexture(0, keyed);
+                for (int call = 0; call < 20; call++) {
+                    const Angle callX(t * 0.6 + call * 0.37), callY(t * 0.4 + call * 0.23);
+                    for (int k = 0; k < 100; k++) {
+                        const float cx = float(W) * (0.5f + 0.46f * SinSum(callX, keyX[k]));
+                        const float cy = float(H) * (0.5f + 0.46f * CosSum(callY, keyY[k]));
+                        const float xs[6] = {-16, 16, -16, 16, 16, -16}, ys[6] = {-16, -16, 16, -16, 16, 16};
+                        for (int j = 0; j < 6; j++) {
+                            D3DTLVERTEX& p = kq[k * 6 + j];
+                            p.sx = cx + xs[j], p.sy = cy + ys[j], p.sz = 0.5f, p.rhw = 1.0f;
+                            p.color = 0xFFFFFFFF, p.specular = 0xFF000000;
+                            p.tu = xs[j] > 0 ? 1.0f : 0.0f, p.tv = ys[j] > 0 ? 1.0f : 0.0f;
+                        }
+                    }
+                    Ck("DrawPrimitive", c.dev->DrawPrimitive(D3DPT_TRIANGLELIST, D3DFVF_TLVERTEX, kq.data(), 600, 0));
+                }
+                c.dev->SetRenderState(D3DRENDERSTATE_COLORKEYENABLE, FALSE);
+            });
+
+    // An 8-bit palettized texture whose palette changes every frame (colour cycling on a
+    // surface drawn through Direct3D): the spheres with it.
+    IDirectDrawSurface7* p8 = nullptr;
+    IDirectDrawPalette* p8pal = nullptr;
+    Test3D7(20, "d3d7-palette", "the spheres with an 8-bit palettized texture whose 256 colours change every frame",
+            [&](D3D7Ctx& c) {
+                DDSURFACEDESC2 d = {};
+                d.dwSize = sizeof(d);
+                d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+                d.dwWidth = d.dwHeight = 128;
+                d.ddsCaps.dwCaps = DDSCAPS_TEXTURE;
+                d.ddsCaps.dwCaps2 = DDSCAPS2_TEXTUREMANAGE;
+                d.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+                d.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_PALETTEINDEXED8;
+                d.ddpfPixelFormat.dwRGBBitCount = 8;
+                if (!Ok("CreateSurface(8-bit palettized texture)", c.d.dd->CreateSurface(&d, &p8, nullptr))) return false;
+                c.owned.push_back(p8);
+                PALETTEENTRY e[256];
+                for (int i = 0; i < 256; i++) e[i] = {BYTE(i), BYTE(255 - i), BYTE(i * 7), 0};
+                if (!Ok("CreatePalette", c.d.dd->CreatePalette(DDPCAPS_8BIT | DDPCAPS_ALLOW256, e, &p8pal, nullptr))) return false;
+                c.owned.push_back(p8pal);
+                if (!Ok("SetPalette (texture)", p8->SetPalette(p8pal))) return false;
+                DDSURFACEDESC2 l = {};
+                l.dwSize = sizeof(l);
+                if (!Ok("Lock (texture)", p8->Lock(nullptr, &l, DDLOCK_WAIT | DDLOCK_WRITEONLY, nullptr))) return false;
+                for (int y = 0; y < 128; y++)
+                    for (int x = 0; x < 128; x++) static_cast<uint8_t*>(l.lpSurface)[y * l.lPitch + x] = uint8_t((x + y * 2) ^ (x >> 3));
+                p8->Unlock(nullptr);
+                return true;
+            },
+            [&](D3D7Ctx& c, int f, double t) {
+                PALETTEENTRY e[256];
+                for (int i = 0; i < 256; i++) {
+                    const int v = (i + f * 3) & 255;
+                    e[i] = {BYTE(v), BYTE((v * 2) & 255), BYTE(255 - v), 0};
+                }
+                Ck("SetEntries", p8pal->SetEntries(0, 0, 256, e));
+                c.Begin(0xFF102010);
+                c.dev->SetTexture(0, p8);
+                for (int i = 0; i < kSpheres; i++) {
+                    D3DMATRIX w = SphereWorld(i, t);
+                    c.dev->SetTransform(D3DTRANSFORMSTATE_WORLD, &w);
+                    Ck("DrawIndexedPrimitive",
+                       c.dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, D3DFVF_VERTEX, mesh.v.data(), nv, mesh.idx.data(), ni, 0));
                 }
             });
 }
@@ -1108,12 +1435,17 @@ void OldLights(D3DLIGHT* l) {
 
 // ---------------------------------------------------------------- Direct3D 6 (IDirect3DDevice3)
 
-void TestD3D6(int number) {
-    const char* name = "d3d6-mesh";
+// fog: d3d6-tablefog, the same with linear table (per-pixel) fog, as many DirectX 5/6 games
+// fogged their distance.
+void TestD3D6(int number, bool fog) {
+    const char* name = fog ? "d3d6-tablefog" : "d3d6-mesh";
     if (!Wanted(name) || g_quit) return;
     g_why.clear();
     char what[160];
-    snprintf(what, sizeof(what), "the %d spheres through IDirect3DDevice3::DrawIndexedPrimitive (DirectX 6)", kSpheres);
+    if (fog)
+        snprintf(what, sizeof(what), "the %d spheres through IDirect3DDevice3 with linear table fog (DirectX 6)", kSpheres);
+    else
+        snprintf(what, sizeof(what), "the %d spheres through IDirect3DDevice3::DrawIndexedPrimitive (DirectX 6)", kSpheres);
     DDOld d;
     IDirect3D3* d3d = nullptr;
     IDirect3DDevice3* dev = nullptr;
@@ -1147,7 +1479,7 @@ void TestD3D6(int number) {
         }
     }
     if (!ok) {
-        Out("%02d %-12s FAILED to set up Direct3D 6 (%s)   %s", number, name, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
+        Failed(number, name, "%02d %-14s FAILED to set up Direct3D 6 (%s)   %s", number, name, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
     } else {
         Mesh mesh;
         const DWORD nv = DWORD(mesh.v.size()), ni = DWORD(mesh.idx.size());
@@ -1165,6 +1497,17 @@ void TestD3D6(int number) {
             dev->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_CCW);
             dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTFG_LINEAR);
             dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTFN_LINEAR);
+            if (fog) {  // from 5 to 8 units away (the spheres are at 5.4 to 6.6): eye distance, or depth
+                float st = 5.0f, en = 8.0f;
+                DWORD sw, ew;
+                memcpy(&sw, &st, 4);
+                memcpy(&ew, &en, 4);
+                dev->SetRenderState(D3DRENDERSTATE_FOGENABLE, TRUE);
+                dev->SetRenderState(D3DRENDERSTATE_FOGCOLOR, 0x00506070);
+                dev->SetRenderState(D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_LINEAR);
+                dev->SetRenderState(D3DRENDERSTATE_FOGTABLESTART, sw);
+                dev->SetRenderState(D3DRENDERSTATE_FOGTABLEEND, ew);
+            }
             for (int i = 0; i < kSpheres; i++) {
                 D3DMATRIX w = SphereWorld(i, t);
                 dev->SetTransform(D3DTRANSFORMSTATE_WORLD, &w);
@@ -1179,6 +1522,7 @@ void TestD3D6(int number) {
             dev->SetTexture(0, nullptr);
             dev->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
             dev->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
+            dev->SetRenderState(D3DRENDERSTATE_FOGENABLE, FALSE);
             Ck("DrawPrimitive (counter)", dev->DrawPrimitive(D3DPT_TRIANGLELIST, D3DFVF_TLVERTEX, v.data(), DWORD(v.size()), 0));
             Ck("EndScene", dev->EndScene());
         };
@@ -1241,7 +1585,7 @@ void TestD3D5(int number) {
         }
     }
     if (!ok) {
-        Out("%02d %-12s FAILED to set up Direct3D 5 (%s)   %s", number, name, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
+        Failed(number, name, "%02d %-14s FAILED to set up Direct3D 5 (%s)   %s", number, name, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
     } else {
         Mesh mesh;
         const DWORD nv = DWORD(mesh.v.size()), ni = DWORD(mesh.idx.size());
@@ -1417,7 +1761,7 @@ void TestExecute(int number) {
         ok = ok && SUCCEEDED(dev->CreateMatrix(&hv)) && SUCCEEDED(dev->CreateMatrix(&hp));
     }
     if (!ok) {
-        Out("%02d %-12s FAILED to set up Direct3D 1-3 (%s)   %s", number, name, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
+        Failed(number, name, "%02d %-14s FAILED to set up Direct3D 1-3 (%s)   %s", number, name, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
     } else {
         Mesh mesh;
         const DWORD nv = DWORD(mesh.v.size()), tris = DWORD(mesh.idx.size() / 3);
@@ -1451,7 +1795,7 @@ void TestExecute(int number) {
         }
         ExecBuf counter;
         if (!ok) {
-            Out("%02d %-12s FAILED to build the execute buffers   %s", number, name, what);
+            Failed(number, name, "%02d %-14s FAILED to build the execute buffers   %s", number, name, what);
         } else {
             Loop lp;
             lp.frame = [&](int, double t) {
@@ -1585,6 +1929,7 @@ void ParseArgs(const char* cmd) {
         else if (a[i] == "-h" && more) g_set.h = atoi(a[++i].c_str());
         else if (a[i] == "-bpp" && more) g_set.bpp = atoi(a[++i].c_str()) == 32 ? 32 : 16;
         else if (a[i] == "-vsync") g_set.vsync = true;
+        else if (a[i] == "-repeat" && more) g_set.repeat = std::clamp(atoi(a[++i].c_str()), 1, 20);
         else if (a[i] == "-only" && more) {
             std::string list = a[++i];
             size_t at = 0;
@@ -1622,19 +1967,26 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     // (ddraw.dll is loaded at start-up: it is imported.)
     SYSTEMTIME st;
     GetLocalTime(&st);
-    Out("== wrapbench %s  %04u-%02u-%02u %02u:%02u  %dx%dx%d, %.0f s a test, vsync %s", kVersion, st.wYear, st.wMonth,
-        st.wDay, st.wHour, st.wMinute, g_set.w, g_set.h, g_set.bpp, g_set.seconds, g_set.vsync ? "on (asked)" : "off (asked)");
+    char runs[32] = "";
+    if (g_set.repeat > 1) snprintf(runs, sizeof(runs), ", %d runs a test", g_set.repeat);
+    Out("== wrapbench %s  %04u-%02u-%02u %02u:%02u  %dx%dx%d, %.0f s a test%s, vsync %s", kVersion, st.wYear, st.wMonth,
+        st.wDay, st.wHour, st.wMinute, g_set.w, g_set.h, g_set.bpp, g_set.seconds, runs, g_set.vsync ? "on (asked)" : "off (asked)");
     Out("   ddraw.dll: %s", DdrawIdentity().c_str());
     g_tick = ClockTick();
     if (g_tick > 0.00005)
         Out("   the clock ticks every %.2f ms: the median and 1%% low are taken over runs of frames, not single ones",
             g_tick * 1000.0);
 
-    Tests2D();
-    TestsD3D7();
-    TestD3D6(11);
-    TestD3D5(12);
-    TestExecute(13);
+    // (-repeat: the tests take turns, a round of all of them at a time.)
+    for (int round = 0; round < g_set.repeat && !g_quit; round++) {
+        Tests2D();
+        TestsD3D7();
+        TestD3D6(11, false);
+        TestD3D5(12);
+        TestExecute(13);
+        TestD3D6(17, true);
+    }
+    PrintResults();
     Out("");
 
     ShowWindow(g_hwnd, SW_HIDE);

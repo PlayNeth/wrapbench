@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.1.0
+- **Seven new tests (14-20)**, each a path where wrappers differ and that no test measured:
+  - **2d-window:** a game in a window: frames drawn into an offscreen surface and blitted onto
+    the primary through a clipper, in the desktop's mode.
+  - **d3d7-lock:** the 3D frame locked between EndScene and Flip, read and written to (a HUD
+    or effect drawn in software over 3D): a wrapper's read-back of the GPU's image and its
+    way back up.
+  - **d3d7-texupload:** four 256x256 video-memory textures rewritten every frame (video,
+    animated surfaces drawn through Direct3D).
+  - **d3d6-tablefog:** d3d6-mesh with linear table fog.
+  - **d3d7-lights:** d3d7-mesh with 12 lights, more than Direct3D 9's fixed pipeline lights
+    at once.
+  - **d3d7-colorkey:** 2000 colour-keyed quads through COLORKEYENABLE.
+  - **d3d7-palette:** an 8-bit palettized texture whose palette changes every frame.
+
+  Tests 01-13 are unchanged: their results compare with 1.0.2's. The name column is two
+  characters wider for the new names.
+- **`-repeat n`:** every test n times, the tests taking turns (a round of all of them, then
+  the next), and each test's line the run with the median average, with every run's average
+  and how far apart they are. A test whose result moves with the machine (a run of d3d7-vb
+  read 18% low in one full run, and not when run again) shows it.
+- **The results are listed by test number** at the end of the run, whatever order the tests
+  ran in.
+
 ## 1.0.2
 - **The tests' own arithmetic no longer takes most of a frame.** d3d7-tl moved its 20,000
   triangles with 160,000 sines and cosines a frame: about 4 ms on a 2.7 GHz Xeon under Wine,
