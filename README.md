@@ -129,6 +129,10 @@ i686-w64-mingw32-g++ -O2 -std=c++17 -static -static-libgcc -static-libstdc++ -mw
     -o wrapbench.exe src/wrapbench.cpp -lddraw -lgdi32 -luser32 -lversion
 ```
 
+## How wrapbench is made
+
+wrapbench is built with AI assistance for writing the code; I direct the work, review the changes and verify its tests against native `ddraw.dll` and DirectDraw wrappers on Windows and Wine.
+
 ## License
 
 GPL-3.0-or-later (see `LICENSE`).
