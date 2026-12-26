@@ -24,7 +24,7 @@ wrapbench [-s seconds] [-w width] [-h height] [-bpp 16|32] [-vsync] [-repeat n] 
 | Option | |
 |---|---|
 | `-s` | seconds measured per test (default 10), after a 2-second warm-up that isn't counted |
-| `-w`, `-h` | the display mode (default 640x480) |
+| `-w`, `-h` | the display mode (default 640x480; 320x200 at least) |
 | `-bpp` | 16 (default) or 32; the 2d-8bit test always uses 8 |
 | `-vsync` | flip with vsync (default: `DDFLIP_NOVSYNC`, so the frame rate isn't capped); 2d-window waits for the vertical blank before each frame |
 | `-repeat` | run every test n times (1 to 20), the tests taking turns: a whole round of them, then the next. Each test's line is the run with the median average, followed by every run's average and how far apart they are |
@@ -125,7 +125,8 @@ ninja -C build
 The source is one file, so the compiler alone works too:
 
 ```
-i686-w64-mingw32-g++ -O2 -std=c++17 -static -static-libgcc -static-libstdc++ -mwindows \
+i686-w64-mingw32-g++ -O2 -std=c++17 -msse2 -mfpmath=sse -DWRAPBENCH_VERSION='"1.1.1"' \
+    -static -static-libgcc -static-libstdc++ -mwindows \
     -o wrapbench.exe src/wrapbench.cpp -lddraw -lgdi32 -luser32 -lversion
 ```
 

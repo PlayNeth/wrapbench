@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.1
+- **2d-8bit no longer measures its own arithmetic.** It worked out each of the screen's 307,200
+  bytes with a division, more than half of its frame with a fast wrapper; the rows are now
+  copied from one made beforehand. **2d-8bit's results can't be compared with 1.1.0's** (they
+  are much higher). d3d7-tl's and d3d7-colorkey's vertices take less of a frame too (SSE2):
+  both rise a little with a fast wrapper. The pictures are the same. wrapbench now needs a
+  processor with SSE2.
+- **Fixed:**
+  - 2d-window ran in whatever size a wrapper had left the window at after the fullscreen
+    tests, rather than in the size asked for.
+  - A test that didn't flip could carry the note of a forced vsync from the test before it.
+  - With `-repeat`, a round skipped at once (Esc) threw away that test's other rounds.
+  - `-w` and `-h` have a smallest size (`-w 64` crashed), and a name `-only` doesn't know is
+    reported at the end of the results.
+  - Closing the window (Alt+F4) stops the run as Q does, with the results so far.
+- **A test that can't be set up says at which step more often:** textures, colour keys, Z
+  buffers, lights, materials, matrices and execute buffers are now named with their error.
+
 ## 1.1.0
 - **Seven new tests (14-20)**, each a path where wrappers differ and that no test measured:
   - **2d-window:** a game in a window: frames drawn into an offscreen surface and blitted onto

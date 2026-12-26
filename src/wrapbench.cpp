@@ -31,6 +31,7 @@
 #include <windows.h>
 #include <ddraw.h>
 #include <d3d.h>
+#include <emmintrin.h>
 
 #include <algorithm>
 #include <cmath>
@@ -44,16 +45,23 @@
 
 namespace {
 
-constexpr char kVersion[] = "1.1.0";
+#ifndef WRAPBENCH_VERSION  // (meson.build's)
+#define WRAPBENCH_VERSION "(version unknown)"
+#endif
+constexpr char kVersion[] = WRAPBENCH_VERSION;
 
 // ---------------------------------------------------------------- settings and results
 
+struct Only {
+    std::string name;
+    bool known = false;  // a test has it
+};
 struct Settings {
     double seconds = 10.0;
     int w = 640, h = 480, bpp = 16;
     bool vsync = false;
     int repeat = 1;
-    std::vector<std::string> only;
+    std::vector<Only> only;
 } g_set;
 
 HWND g_hwnd;
@@ -79,6 +87,7 @@ void Out(const char* fmt, ...) {
 // Each test's outcome in each round (-repeat), printed in the tests' order at the end.
 struct Outcome {
     bool ok = false;
+    bool skipped = false;  // before a frame was counted
     double avg = 0.0;
     std::string line;  // the results line as one run gives it
     std::string head, note, what;  // (its parts: the figures; the notes; what the test does)
@@ -99,7 +108,7 @@ void Record(int number, const char* name, const Outcome& o) {
     g_results.push_back({number, name, {o}});
 }
 
-// A test that couldn't run (set-up failed, every frame failed, skipped at once).
+// A test that couldn't run (set-up failed, every frame failed).
 void Failed(int number, const char* name, const char* fmt, ...) {
     char b[1024];
     va_list a;
@@ -113,28 +122,31 @@ void Failed(int number, const char* name, const char* fmt, ...) {
 
 // The results, test by test: one run's line as it is; with several, the run whose average is
 // the median (the lower of the two middle ones for an even count), and every run's average in
-// the order run. A test that failed in any round shows its first failure.
+// the order run. A test that failed in any round shows its first failure; a round it was skipped
+// in at once is left out, unless there is no other.
 void PrintResults() {
     std::sort(g_results.begin(), g_results.end(), [](const TestResults& a, const TestResults& b) { return a.number < b.number; });
     for (const TestResults& r : g_results) {
         const Outcome* bad = nullptr;
-        for (const Outcome& o : r.runs)
-            if (!o.ok && !bad) bad = &o;
-        if (bad || r.runs.size() == 1) {
-            Out("%s", (bad ? bad : &r.runs[0])->line.c_str());
+        std::vector<const Outcome*> ran;
+        for (const Outcome& o : r.runs) {
+            if (o.ok) ran.push_back(&o);
+            else if (!o.skipped && !bad) bad = &o;
+        }
+        if (bad || ran.size() <= 1) {
+            Out("%s", (bad ? bad : ran.empty() ? &r.runs[0] : ran[0])->line.c_str());
             continue;
         }
-        std::vector<const Outcome*> order;
-        for (const Outcome& o : r.runs) order.push_back(&o);
+        std::vector<const Outcome*> order = ran;
         std::sort(order.begin(), order.end(), [](const Outcome* a, const Outcome* b) { return a->avg < b->avg; });
         const Outcome& mid = *order[(order.size() - 1) / 2];
-        std::string runs = "  (" + std::to_string(r.runs.size()) + " runs, averages";
+        std::string runs = "  (" + std::to_string(ran.size()) + " runs, averages";
         double lo = 1e30, hi = 0.0;
-        for (const Outcome& o : r.runs) {
+        for (const Outcome* o : ran) {
             char v[32];
-            snprintf(v, sizeof(v), " %.1f", o.avg);
+            snprintf(v, sizeof(v), " %.1f", o->avg);
             runs += v;
-            lo = std::min(lo, o.avg), hi = std::max(hi, o.avg);
+            lo = std::min(lo, o->avg), hi = std::max(hi, o->avg);
         }
         char spread[48];
         snprintf(spread, sizeof(spread), ": %.1f%% apart)", lo > 0.0 ? 100.0 * (hi - lo) / lo : 0.0);
@@ -153,6 +165,11 @@ bool Ok(const char* step, HRESULT hr) {
         g_why = b;
     }
     return false;
+}
+
+// A test whose set-up failed: the step, as Ok noted it.
+void SetupFailed(int number, const char* name, const char* setup, const char* what) {
+    Failed(number, name, "%02d %-14s FAILED to set up %s (%s)   %s", number, name, setup, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
 }
 
 // What the tests read (d3d7-lock), kept so that the reading isn't optimized away.
@@ -229,9 +246,10 @@ double SteppedClock(std::vector<double> times) {
 
 bool Wanted(const char* name) {
     if (g_set.only.empty()) return true;
-    for (const std::string& s : g_set.only)
-        if (s == name) return true;
-    return false;
+    bool wanted = false;
+    for (Only& o : g_set.only)
+        if (o.name == name) wanted = o.known = true;
+    return wanted;
 }
 
 void Pump() {
@@ -333,6 +351,7 @@ void Run(int number, const char* name, const char* what, Loop& l) {
     g_frameFailed = false;
     g_why.clear();
     bool vsyncForced = false;
+    g_vsyncForced = false;  // (2d-window doesn't flip)
     while (!g_skip) {
         Pump();
         const double t = Now() - t0;
@@ -365,7 +384,12 @@ void Run(int number, const char* name, const char* what, Loop& l) {
         return;
     }
     if (times.empty()) {
-        Failed(number, name, "%02d %-14s skipped", number, name);
+        Outcome o;
+        o.skipped = true;
+        char b[64];
+        snprintf(b, sizeof(b), "%02d %-14s skipped", number, name);
+        o.line = b;
+        Record(number, name, o);
         return;
     }
     double sum = 0.0;
@@ -532,6 +556,19 @@ void TextureTexels(uint8_t* bits, LONG pitch, int variant) {
     }
 }
 
+// The new texture t with those texels, or released and null.
+template <class Desc, class S> S* Textured(S* t, int variant) {
+    Desc l = {};
+    l.dwSize = sizeof(l);
+    if (!Ok("Lock (texture)", t->Lock(nullptr, &l, DDLOCK_WAIT | DDLOCK_WRITEONLY, nullptr))) {
+        t->Release();
+        return nullptr;
+    }
+    TextureTexels(static_cast<uint8_t*>(l.lpSurface), l.lPitch, variant);
+    t->Unlock(nullptr);
+    return t;
+}
+
 template <class D> void Rgb565(D* pf) {
     pf->dwSize = sizeof(*pf);
     pf->dwFlags = DDPF_RGB;
@@ -618,6 +655,8 @@ struct DD7 {
     // offscreen surface of the window's size and blitted onto the primary (Present).
     bool OpenWindowed() {
         windowed = true;
+        // (The size asked for, whatever the wrapper left it at after the fullscreen tests.)
+        SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, g_set.w, g_set.h, SWP_SHOWWINDOW);
         if (!Ok("SetCooperativeLevel", dd->SetCooperativeLevel(g_hwnd, DDSCL_NORMAL))) return false;
         DDSURFACEDESC2 d = {};
         d.dwSize = sizeof(d);
@@ -684,10 +723,10 @@ struct DD7 {
 };
 
 // Writes a sprite into a surface (any depth): a ball on the key colour (0), lit from the left.
-void SpriteTexels(IDirectDrawSurface7* s, const DD7& d, int size) {
+bool SpriteTexels(IDirectDrawSurface7* s, const DD7& d, int size) {
     DDSURFACEDESC2 sd = {};
     sd.dwSize = sizeof(sd);
-    if (FAILED(s->Lock(nullptr, &sd, DDLOCK_WAIT | DDLOCK_WRITEONLY, nullptr))) return;
+    if (!Ok("Lock (sprite)", s->Lock(nullptr, &sd, DDLOCK_WAIT | DDLOCK_WRITEONLY, nullptr))) return false;
     const int bytes = int(sd.ddpfPixelFormat.dwRGBBitCount / 8);
     for (int y = 0; y < size; y++) {
         uint8_t* row = static_cast<uint8_t*>(sd.lpSurface) + y * sd.lPitch;
@@ -705,7 +744,7 @@ void SpriteTexels(IDirectDrawSurface7* s, const DD7& d, int size) {
     }
     s->Unlock(nullptr);
     DDCOLORKEY key = {0, 0};
-    s->SetColorKey(DDCKEY_SRCBLT, &key);
+    return Ok("SetColorKey", s->SetColorKey(DDCKEY_SRCBLT, &key));
 }
 
 // The tests' own arithmetic is kept small against what they measure: where a frame moves
@@ -735,8 +774,10 @@ void Test2D(int number, const char* name, int bpp, const char* what,
     g_why.clear();
     DD7 d;
     if (!d.Open(bpp, false) || (setup && !setup(d))) {
-        if (bpp) Failed(number, name, "%02d %-14s FAILED to set up %dx%dx%d (%s)   %s", number, name, g_set.w, g_set.h, bpp, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
-        else Failed(number, name, "%02d %-14s FAILED to set up a %dx%d window (%s)   %s", number, name, g_set.w, g_set.h, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
+        char setup[48];
+        if (bpp) snprintf(setup, sizeof(setup), "%dx%dx%d", g_set.w, g_set.h, bpp);
+        else snprintf(setup, sizeof(setup), "a %dx%d window", g_set.w, g_set.h);
+        SetupFailed(number, name, setup, what);
         return;
     }
     Loop l;
@@ -763,8 +804,7 @@ void Tests2D() {
     IDirectDrawSurface7* sprite = nullptr;
     auto makeSprite = [&](DD7& d) {
         sprite = d.Offscreen(32, 32);
-        if (sprite) SpriteTexels(sprite, d, 32);
-        return sprite != nullptr;
+        return sprite && SpriteTexels(sprite, d, 32);
     };
     // Sprite i moves along sin(a * 1.3 + i * 0.37) and cos(a * 0.9 + i * 0.61), with
     // a = t * (0.5 + (i % 7) * 0.1) + i: seven speeds (the parts with t), and each sprite's
@@ -805,8 +845,7 @@ void Tests2D() {
            },
            [&](DD7& d) {
                pic = d.Offscreen(64, 64);
-               if (pic) SpriteTexels(pic, d, 64);
-               return pic != nullptr;
+               return pic && SpriteTexels(pic, d, 64);
            });
     pic = nullptr;
 
@@ -850,6 +889,8 @@ void Tests2D() {
 
     // An 8-bit mode as most DirectDraw games of the era ran: a palette animated every frame,
     // the screen written through Lock, sprites on top.
+    std::vector<uint8_t> stripes(W + H);
+    for (int i = 0; i < W + H; i++) stripes[i] = uint8_t(1 + (i / 4) % 254);
     Test2D(6, "2d-8bit", 8, "8-bit mode: palette animated + whole screen through Lock + 500 sprites a frame",
            [&](DD7& d, int f, double t) {
                PALETTEENTRY e[254];
@@ -861,10 +902,9 @@ void Tests2D() {
                DDSURFACEDESC2 sd = {};
                sd.dwSize = sizeof(sd);
                if (!Ok("Lock", d.back->Lock(nullptr, &sd, DDLOCK_WAIT | DDLOCK_WRITEONLY, nullptr))) return false;
-               for (int y = 0; y < H; y++) {
-                   uint8_t* row = static_cast<uint8_t*>(sd.lpSurface) + y * sd.lPitch;
-                   for (int x = 0; x < W; x++) row[x] = uint8_t(1 + ((x / 4 + y / 4) % 254));
-               }
+               // (Pixel x,y: 1 + (x / 4 + y / 4) % 254, from a row made once.)
+               for (int y = 0; y < H; y++)
+                   memcpy(static_cast<uint8_t*>(sd.lpSurface) + y * sd.lPitch, stripes.data() + (y & ~3), W);
                d.back->Unlock(nullptr);
                sprites(d, 500, t);
                return true;
@@ -902,13 +942,7 @@ IDirectDrawSurface7* Texture7(IDirectDraw7* dd, int variant) {
     Rgb565(&d.ddpfPixelFormat);
     IDirectDrawSurface7* t = nullptr;
     if (!Ok("CreateSurface(texture)", dd->CreateSurface(&d, &t, nullptr))) return nullptr;
-    DDSURFACEDESC2 l = {};
-    l.dwSize = sizeof(l);
-    if (SUCCEEDED(t->Lock(nullptr, &l, DDLOCK_WAIT | DDLOCK_WRITEONLY, nullptr))) {
-        TextureTexels(static_cast<uint8_t*>(l.lpSurface), l.lPitch, variant);
-        t->Unlock(nullptr);
-    }
-    return t;
+    return Textured<DDSURFACEDESC2>(t, variant);
 }
 
 struct D3D7Ctx {
@@ -982,7 +1016,7 @@ void Test3D7(int number, const char* name, const char* what, const std::function
     g_why.clear();
     D3D7Ctx c;
     if (!c.Open() || (setup && !setup(c))) {
-        Failed(number, name, "%02d %-14s FAILED to set up Direct3D 7 (%s)   %s", number, name, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
+        SetupFailed(number, name, "Direct3D 7", what);
         return;
     }
     std::string full = std::string(what) + " (" + c.kind + " device)";
@@ -1005,7 +1039,15 @@ void TestsD3D7() {
     Angle triX[100], triY[100], corner[100][3];
     for (int k = 0; k < 100; k++) {
         triX[k] = Angle(k * 0.071), triY[k] = Angle(k * 0.053);
-        for (int j = 0; j < 3; j++) corner[k][j] = Angle(double(float(j) * 2.094f + float(k)));
+        for (int j = 0; j < 3; j++) {
+            corner[k][j] = Angle(double(float(j) * 2.094f + float(k)));
+            D3DTLVERTEX& p = tl[k * 3 + j];  // (what doesn't change from frame to frame)
+            p.sz = 0.5f;
+            p.rhw = 1.0f;
+            p.specular = 0xFF000000;
+            p.tu = float(j & 1);
+            p.tv = float(j >> 1);
+        }
     }
     Test3D7(7, "d3d7-tl", "20000 transformed textured triangles a frame, 100 a DrawPrimitive", nullptr,
             [&](D3D7Ctx& c, int, double t) {
@@ -1013,21 +1055,20 @@ void TestsD3D7() {
                 c.dev->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
                 c.dev->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
                 const Angle spin(t);
+                __m128 offset[300];  // (the corners about their centre: the same in every call)
+                for (int k = 0; k < 100; k++)
+                    for (int j = 0; j < 3; j++) offset[k * 3 + j] = _mm_setr_ps(16.0f * CosSum(spin, corner[k][j]), 16.0f * SinSum(spin, corner[k][j]), 0.0f, 0.0f);
                 for (int call = 0; call < 200; call++) {
                     const Angle callX(t * 0.7 + call * 0.13), callY(t * 0.5 + call * 0.29);
+                    const DWORD red = (DWORD(call * 5) & 0xFF) << 16;
                     for (int k = 0; k < 100; k++) {
-                        const float cx = float(W) * (0.5f + 0.45f * SinSum(callX, triX[k]));
-                        const float cy = float(H) * (0.5f + 0.45f * CosSum(callY, triY[k]));
+                        const __m128 centre = _mm_setr_ps(float(W) * (0.5f + 0.45f * SinSum(callX, triX[k])),
+                                                          float(H) * (0.5f + 0.45f * CosSum(callY, triY[k])), 0.0f, 0.0f);
+                        const DWORD color = 0xFF0000C0 | red | DWORD(k * 2) << 8;
                         for (int j = 0; j < 3; j++) {
                             D3DTLVERTEX& p = tl[k * 3 + j];
-                            p.sx = cx + 16.0f * CosSum(spin, corner[k][j]);
-                            p.sy = cy + 16.0f * SinSum(spin, corner[k][j]);
-                            p.sz = 0.5f;
-                            p.rhw = 1.0f;
-                            p.color = 0xFF000000 | (DWORD(call * 5) & 0xFF) << 16 | DWORD(k * 2) << 8 | 0xC0;
-                            p.specular = 0xFF000000;
-                            p.tu = float(j & 1);
-                            p.tv = float(j >> 1);
+                            _mm_storel_pi(reinterpret_cast<__m64*>(&p.sx), _mm_add_ps(centre, offset[k * 3 + j]));
+                            p.color = color;
                         }
                     }
                     Ck("DrawPrimitive", c.dev->DrawPrimitive(D3DPT_TRIANGLELIST, D3DFVF_TLVERTEX, tl.data(), 300, 0));
@@ -1199,7 +1240,15 @@ void TestsD3D7() {
     IDirectDrawSurface7* keyed = nullptr;
     std::vector<D3DTLVERTEX> kq(600);
     Angle keyX[100], keyY[100];
-    for (int k = 0; k < 100; k++) keyX[k] = Angle(k * 0.083), keyY[k] = Angle(k * 0.061);
+    for (int k = 0; k < 100; k++) {
+        keyX[k] = Angle(k * 0.083), keyY[k] = Angle(k * 0.061);
+        for (int j = 0; j < 6; j++) {
+            D3DTLVERTEX& p = kq[k * 6 + j];
+            p.sz = 0.5f, p.rhw = 1.0f;
+            p.color = 0xFFFFFFFF, p.specular = 0xFF000000;
+            p.tu = j == 1 || j == 3 || j == 4 ? 1.0f : 0.0f, p.tv = j == 2 || j >= 4 ? 1.0f : 0.0f;
+        }
+    }
     Test3D7(19, "d3d7-colorkey", "2000 colour-keyed 32x32 quads (COLORKEYENABLE), 100 a DrawPrimitive",
             [&](D3D7Ctx& c) {
                 DDSURFACEDESC2 d = {};
@@ -1237,12 +1286,9 @@ void TestsD3D7() {
                     for (int k = 0; k < 100; k++) {
                         const float cx = float(W) * (0.5f + 0.46f * SinSum(callX, keyX[k]));
                         const float cy = float(H) * (0.5f + 0.46f * CosSum(callY, keyY[k]));
-                        const float xs[6] = {-16, 16, -16, 16, 16, -16}, ys[6] = {-16, -16, 16, -16, 16, 16};
                         for (int j = 0; j < 6; j++) {
                             D3DTLVERTEX& p = kq[k * 6 + j];
-                            p.sx = cx + xs[j], p.sy = cy + ys[j], p.sz = 0.5f, p.rhw = 1.0f;
-                            p.color = 0xFFFFFFFF, p.specular = 0xFF000000;
-                            p.tu = xs[j] > 0 ? 1.0f : 0.0f, p.tv = ys[j] > 0 ? 1.0f : 0.0f;
+                            p.sx = cx + (p.tu > 0.0f ? 16.0f : -16.0f), p.sy = cy + (p.tv > 0.0f ? 16.0f : -16.0f);
                         }
                     }
                     Ck("DrawPrimitive", c.dev->DrawPrimitive(D3DPT_TRIANGLELIST, D3DFVF_TLVERTEX, kq.data(), 600, 0));
@@ -1349,7 +1395,7 @@ struct DDOld {
             if (!Ok("CreateSurface", dd4->CreateSurface(&zd, &z, nullptr))) return false;
             const HRESULT hr = back4->AddAttachedSurface(z);
             z->Release();
-            return SUCCEEDED(hr);
+            return Ok("AddAttachedSurface(Z)", hr);
         }
         if (!Ok("SetDisplayMode", dd1->SetDisplayMode(g_set.w, g_set.h, g_set.bpp))) return false;
         DDSURFACEDESC d = {};
@@ -1371,7 +1417,7 @@ struct DDOld {
         if (!Ok("CreateSurface", dd1->CreateSurface(&zd, &z, nullptr))) return false;
         const HRESULT hr = back1->AddAttachedSurface(z);
         z->Release();
-        return SUCCEEDED(hr);
+        return Ok("AddAttachedSurface(Z)", hr);
     }
 };
 
@@ -1384,13 +1430,7 @@ IDirectDrawSurface* Texture1(IDirectDraw* dd, int variant) {
     Rgb565(&d.ddpfPixelFormat);
     IDirectDrawSurface* t = nullptr;
     if (!Ok("CreateSurface(texture)", dd->CreateSurface(&d, &t, nullptr))) return nullptr;
-    DDSURFACEDESC l = {};
-    l.dwSize = sizeof(l);
-    if (SUCCEEDED(t->Lock(nullptr, &l, DDLOCK_WAIT | DDLOCK_WRITEONLY, nullptr))) {
-        TextureTexels(static_cast<uint8_t*>(l.lpSurface), l.lPitch, variant);
-        t->Unlock(nullptr);
-    }
-    return t;
+    return Textured<DDSURFACEDESC>(t, variant);
 }
 
 IDirectDrawSurface4* Texture4(IDirectDraw4* dd, int variant) {
@@ -1403,14 +1443,27 @@ IDirectDrawSurface4* Texture4(IDirectDraw4* dd, int variant) {
     Rgb565(&d.ddpfPixelFormat);
     IDirectDrawSurface4* t = nullptr;
     if (!Ok("CreateSurface(texture)", dd->CreateSurface(&d, &t, nullptr))) return nullptr;
-    DDSURFACEDESC2 l = {};
-    l.dwSize = sizeof(l);
-    if (SUCCEEDED(t->Lock(nullptr, &l, DDLOCK_WAIT | DDLOCK_WRITEONLY, nullptr))) {
-        TextureTexels(static_cast<uint8_t*>(l.lpSurface), l.lPitch, variant);
-        t->Unlock(nullptr);
-    }
-    return t;
+    return Textured<DDSURFACEDESC2>(t, variant);
 }
+
+// An interface pointer, released at the end of its scope.
+template <class T> struct Com {
+    T* p = nullptr;
+    Com() = default;
+    Com(const Com&) = delete;
+    Com& operator=(const Com&) = delete;
+    Com& operator=(T* q) {
+        if (p) p->Release();
+        p = q;
+        return *this;
+    }
+    ~Com() {
+        if (p) p->Release();
+    }
+    T** operator&() { return &p; }
+    T* operator->() const { return p; }
+    operator T*() const { return p; }
+};
 
 // The material every older test uses (handles: Direct3D 2-6).
 D3DMATERIAL WhiteMaterial() {
@@ -1433,6 +1486,20 @@ void OldLights(D3DLIGHT* l) {
     l[1].dvAttenuation0 = 1.0f;
 }
 
+// Those lights in the viewport, and the material made and its handle got.
+template <class D3D, class Dev, class Vp, class Mat>
+bool LightsAndMaterial(D3D* d3d, Dev* dev, Vp* vp, Com<IDirect3DLight> (&lights)[2], Com<Mat>& mat, D3DMATERIALHANDLE* mh) {
+    D3DLIGHT l[2];
+    OldLights(l);
+    for (int i = 0; i < 2; i++) {
+        if (!Ok("CreateLight", d3d->CreateLight(&lights[i], nullptr))) return false;
+        if (!Ok("SetLight", lights[i]->SetLight(&l[i])) || !Ok("AddLight", vp->AddLight(lights[i]))) return false;
+    }
+    if (!Ok("CreateMaterial", d3d->CreateMaterial(&mat, nullptr))) return false;
+    D3DMATERIAL m = WhiteMaterial();
+    return Ok("SetMaterial", mat->SetMaterial(&m)) && Ok("GetHandle (material)", mat->GetHandle(dev, mh));
+}
+
 // ---------------------------------------------------------------- Direct3D 6 (IDirect3DDevice3)
 
 // fog: d3d6-tablefog, the same with linear table (per-pixel) fog, as many DirectX 5/6 games
@@ -1447,39 +1514,28 @@ void TestD3D6(int number, bool fog) {
     else
         snprintf(what, sizeof(what), "the %d spheres through IDirect3DDevice3::DrawIndexedPrimitive (DirectX 6)", kSpheres);
     DDOld d;
-    IDirect3D3* d3d = nullptr;
-    IDirect3DDevice3* dev = nullptr;
-    IDirect3DViewport3* vp = nullptr;
-    IDirect3DMaterial3* mat = nullptr;
-    IDirect3DLight* lights[2] = {};
-    IDirectDrawSurface4* surf[8] = {};
-    IDirect3DTexture2* tex[8] = {};
+    Com<IDirect3D3> d3d;
+    Com<IDirect3DDevice3> dev;
+    Com<IDirect3DViewport3> vp;
+    Com<IDirect3DMaterial3> mat;
+    Com<IDirect3DLight> lights[2];
+    Com<IDirectDrawSurface4> surf[8];
+    Com<IDirect3DTexture2> tex[8];
     bool ok = d.Open(true) && Ok("QueryInterface(IDirect3D3)", d.dd4->QueryInterface(IID_IDirect3D3, reinterpret_cast<void**>(&d3d))) &&
               Ok("CreateDevice(HAL)", d3d->CreateDevice(IID_IDirect3DHALDevice, d.back4, &dev, nullptr)) &&
               Ok("CreateViewport", d3d->CreateViewport(&vp, nullptr)) && Ok("AddViewport", dev->AddViewport(vp));
     for (int i = 0; ok && i < 8; i++)
         ok = (surf[i] = Texture4(d.dd4, i)) &&
-             SUCCEEDED(surf[i]->QueryInterface(IID_IDirect3DTexture2, reinterpret_cast<void**>(&tex[i])));
+             Ok("QueryInterface(IDirect3DTexture2)", surf[i]->QueryInterface(IID_IDirect3DTexture2, reinterpret_cast<void**>(&tex[i])));
     D3DMATERIALHANDLE mh = 0;
     if (ok) {
         D3DVIEWPORT2 v2 = {sizeof(v2), 0, 0, DWORD(g_set.w), DWORD(g_set.h), -1.0f, 1.0f, 2.0f, 2.0f, 0.0f, 1.0f};
         vp->SetViewport2(&v2);
         dev->SetCurrentViewport(vp);
-        D3DLIGHT l[2];
-        OldLights(l);
-        for (int i = 0; ok && i < 2; i++) {
-            ok = SUCCEEDED(d3d->CreateLight(&lights[i], nullptr));
-            if (ok) lights[i]->SetLight(&l[i]), vp->AddLight(lights[i]);
-        }
-        ok = ok && SUCCEEDED(d3d->CreateMaterial(&mat, nullptr));
-        if (ok) {
-            D3DMATERIAL m = WhiteMaterial();
-            mat->SetMaterial(&m);
-            mat->GetHandle(dev, &mh);
-        }
+        ok = LightsAndMaterial(d3d.p, dev.p, vp.p, lights, mat, &mh);
     }
     if (!ok) {
-        Failed(number, name, "%02d %-14s FAILED to set up Direct3D 6 (%s)   %s", number, name, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
+        SetupFailed(number, name, "Direct3D 6", what);
     } else {
         Mesh mesh;
         const DWORD nv = DWORD(mesh.v.size()), ni = DWORD(mesh.idx.size());
@@ -1529,16 +1585,6 @@ void TestD3D6(int number, bool fog) {
         lp.flip = [&] { return FlipChain(d.primary4); };
         Run(number, name, what, lp);
     }
-    for (auto* t : tex)
-        if (t) t->Release();
-    for (auto* s : surf)
-        if (s) s->Release();
-    for (auto* l : lights)
-        if (l) l->Release();
-    if (mat) mat->Release();
-    if (vp) vp->Release();
-    if (dev) dev->Release();
-    if (d3d) d3d->Release();
 }
 
 // ---------------------------------------------------------------- Direct3D 5 (IDirect3DDevice2)
@@ -1551,41 +1597,30 @@ void TestD3D5(int number) {
     snprintf(what, sizeof(what), "the %d spheres through IDirect3DDevice2::DrawIndexedPrimitive, texture handles (DirectX 5)",
              kSpheres);
     DDOld d;
-    IDirect3D2* d3d = nullptr;
-    IDirect3DDevice2* dev = nullptr;
-    IDirect3DViewport2* vp = nullptr;
-    IDirect3DMaterial2* mat = nullptr;
-    IDirect3DLight* lights[2] = {};
-    IDirectDrawSurface* surf[8] = {};
-    IDirect3DTexture2* tex[8] = {};
+    Com<IDirect3D2> d3d;
+    Com<IDirect3DDevice2> dev;
+    Com<IDirect3DViewport2> vp;
+    Com<IDirect3DMaterial2> mat;
+    Com<IDirect3DLight> lights[2];
+    Com<IDirectDrawSurface> surf[8];
+    Com<IDirect3DTexture2> tex[8];
     D3DTEXTUREHANDLE th[8] = {};
     bool ok = d.Open(false) && Ok("QueryInterface(IDirect3D2)", d.dd1->QueryInterface(IID_IDirect3D2, reinterpret_cast<void**>(&d3d))) &&
               Ok("CreateDevice(HAL)", d3d->CreateDevice(IID_IDirect3DHALDevice, d.back1, &dev)) &&
               Ok("CreateViewport", d3d->CreateViewport(&vp, nullptr)) && Ok("AddViewport", dev->AddViewport(vp));
     for (int i = 0; ok && i < 8; i++)
         ok = (surf[i] = Texture1(d.dd1, i)) &&
-             SUCCEEDED(surf[i]->QueryInterface(IID_IDirect3DTexture2, reinterpret_cast<void**>(&tex[i]))) &&
-             SUCCEEDED(tex[i]->GetHandle(dev, &th[i]));
+             Ok("QueryInterface(IDirect3DTexture2)", surf[i]->QueryInterface(IID_IDirect3DTexture2, reinterpret_cast<void**>(&tex[i]))) &&
+             Ok("GetHandle (texture)", tex[i]->GetHandle(dev, &th[i]));
     D3DMATERIALHANDLE mh = 0;
     if (ok) {
         D3DVIEWPORT2 v2 = {sizeof(v2), 0, 0, DWORD(g_set.w), DWORD(g_set.h), -1.0f, 1.0f, 2.0f, 2.0f, 0.0f, 1.0f};
         vp->SetViewport2(&v2);
         dev->SetCurrentViewport(vp);
-        D3DLIGHT l[2];
-        OldLights(l);
-        for (int i = 0; ok && i < 2; i++) {
-            ok = SUCCEEDED(d3d->CreateLight(&lights[i], nullptr));
-            if (ok) lights[i]->SetLight(&l[i]), vp->AddLight(lights[i]);
-        }
-        ok = ok && SUCCEEDED(d3d->CreateMaterial(&mat, nullptr));
-        if (ok) {
-            D3DMATERIAL m = WhiteMaterial();
-            mat->SetMaterial(&m);
-            mat->GetHandle(dev, &mh);
-        }
+        ok = LightsAndMaterial(d3d.p, dev.p, vp.p, lights, mat, &mh);
     }
     if (!ok) {
-        Failed(number, name, "%02d %-14s FAILED to set up Direct3D 5 (%s)   %s", number, name, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
+        SetupFailed(number, name, "Direct3D 5", what);
     } else {
         Mesh mesh;
         const DWORD nv = DWORD(mesh.v.size()), ni = DWORD(mesh.idx.size());
@@ -1623,16 +1658,6 @@ void TestD3D5(int number) {
         lp.flip = [&] { return FlipChain(d.primary1); };
         Run(number, name, what, lp);
     }
-    for (auto* t : tex)
-        if (t) t->Release();
-    for (auto* s : surf)
-        if (s) s->Release();
-    for (auto* l : lights)
-        if (l) l->Release();
-    if (mat) mat->Release();
-    if (vp) vp->Release();
-    if (dev) dev->Release();
-    if (d3d) d3d->Release();
 }
 
 // ---------------------------------------------------------------- Direct3D 1-3 (execute buffers)
@@ -1648,16 +1673,13 @@ uint8_t* Ins(uint8_t* at, BYTE op, BYTE size, WORD count) {
 // One execute buffer: `nv` vertices (copied as given, of D3DVERTEX or D3DTLVERTEX size),
 // then the instructions `build` writes. Recreated when too small.
 struct ExecBuf {
-    IDirect3DExecuteBuffer* eb = nullptr;
+    Com<IDirect3DExecuteBuffer> eb;
     DWORD size = 0;
-    ~ExecBuf() {
-        if (eb) eb->Release();
-    }
     bool Fill(IDirect3DDevice* dev, const void* verts, DWORD nv, DWORD vertBytes, DWORD insBytes,
               const std::function<uint8_t*(uint8_t*)>& build) {
         const DWORD need = nv * vertBytes + insBytes + 64;
         if (!eb || size < need) {
-            if (eb) eb->Release(), eb = nullptr;
+            eb = nullptr;
             D3DEXECUTEBUFFERDESC ed = {sizeof(ed), D3DDEB_BUFSIZE, 0, need, nullptr};
             if (!Ok("CreateExecuteBuffer", dev->CreateExecuteBuffer(&ed, &eb, nullptr))) return false;
             size = need;
@@ -1676,7 +1698,7 @@ struct ExecBuf {
         ex.dwVertexCount = nv;
         ex.dwInstructionOffset = DWORD(ins - base);
         ex.dwInstructionLength = DWORD(end - ins);
-        return SUCCEEDED(eb->SetExecuteData(&ex));
+        return Ok("SetExecuteData", eb->SetExecuteData(&ex));
     }
 };
 
@@ -1717,13 +1739,13 @@ void TestExecute(int number) {
     char what[160];
     snprintf(what, sizeof(what), "the %d spheres through execute buffers, one Execute each (DirectX 1-3)", kSpheres);
     DDOld d;
-    IDirect3D* d3d = nullptr;
-    IDirect3DDevice* dev = nullptr;
-    IDirect3DViewport* vp = nullptr;
-    IDirect3DMaterial* mat = nullptr;
-    IDirect3DLight* lights[2] = {};
-    IDirectDrawSurface* surf[8] = {};
-    IDirect3DTexture* tex[8] = {};
+    Com<IDirect3D> d3d;
+    Com<IDirect3DDevice> dev;
+    Com<IDirect3DViewport> vp;
+    Com<IDirect3DMaterial> mat;
+    Com<IDirect3DLight> lights[2];
+    Com<IDirectDrawSurface> surf[8];
+    Com<IDirect3DTexture> tex[8];
     D3DTEXTUREHANDLE th[8] = {};
     D3DMATRIXHANDLE world[kSpheres] = {}, hv = 0, hp = 0;
     bool ok = d.Open(false) && Ok("QueryInterface(IDirect3D)", d.dd1->QueryInterface(IID_IDirect3D, reinterpret_cast<void**>(&d3d))) &&
@@ -1731,8 +1753,8 @@ void TestExecute(int number) {
               Ok("CreateViewport", d3d->CreateViewport(&vp, nullptr)) && Ok("AddViewport", dev->AddViewport(vp));
     for (int i = 0; ok && i < 8; i++)
         ok = (surf[i] = Texture1(d.dd1, i)) &&
-             SUCCEEDED(surf[i]->QueryInterface(IID_IDirect3DTexture, reinterpret_cast<void**>(&tex[i]))) &&
-             SUCCEEDED(tex[i]->GetHandle(dev, &th[i]));
+             Ok("QueryInterface(IDirect3DTexture)", surf[i]->QueryInterface(IID_IDirect3DTexture, reinterpret_cast<void**>(&tex[i]))) &&
+             Ok("GetHandle (texture)", tex[i]->GetHandle(dev, &th[i]));
     D3DMATERIALHANDLE mh = 0;
     if (ok) {
         D3DVIEWPORT v1 = {};
@@ -1745,23 +1767,12 @@ void TestExecute(int number) {
         v1.dvMaxY = 1.0f;
         v1.dvMaxZ = 1.0f;
         vp->SetViewport(&v1);
-        D3DLIGHT l[2];
-        OldLights(l);
-        for (int i = 0; ok && i < 2; i++) {
-            ok = SUCCEEDED(d3d->CreateLight(&lights[i], nullptr));
-            if (ok) lights[i]->SetLight(&l[i]), vp->AddLight(lights[i]);
-        }
-        ok = ok && SUCCEEDED(d3d->CreateMaterial(&mat, nullptr));
-        if (ok) {
-            D3DMATERIAL m = WhiteMaterial();
-            mat->SetMaterial(&m);
-            mat->GetHandle(dev, &mh);
-        }
-        for (int i = 0; ok && i < kSpheres; i++) ok = SUCCEEDED(dev->CreateMatrix(&world[i]));
-        ok = ok && SUCCEEDED(dev->CreateMatrix(&hv)) && SUCCEEDED(dev->CreateMatrix(&hp));
+        ok = LightsAndMaterial(d3d.p, dev.p, vp.p, lights, mat, &mh);
+        for (int i = 0; ok && i < kSpheres; i++) ok = Ok("CreateMatrix", dev->CreateMatrix(&world[i]));
+        ok = ok && Ok("CreateMatrix", dev->CreateMatrix(&hv)) && Ok("CreateMatrix", dev->CreateMatrix(&hp));
     }
     if (!ok) {
-        Failed(number, name, "%02d %-14s FAILED to set up Direct3D 1-3 (%s)   %s", number, name, g_why.empty() ? "a step without an error code" : g_why.c_str(), what);
+        SetupFailed(number, name, "Direct3D 1-3", what);
     } else {
         Mesh mesh;
         const DWORD nv = DWORD(mesh.v.size()), tris = DWORD(mesh.idx.size() / 3);
@@ -1795,7 +1806,7 @@ void TestExecute(int number) {
         }
         ExecBuf counter;
         if (!ok) {
-            Failed(number, name, "%02d %-14s FAILED to build the execute buffers   %s", number, name, what);
+            Failed(number, name, "%02d %-14s FAILED to build the execute buffers (%s)   %s", number, name, g_why.c_str(), what);
         } else {
             Loop lp;
             lp.frame = [&](int, double t) {
@@ -1839,16 +1850,6 @@ void TestExecute(int number) {
         if (h) dev->DeleteMatrix(h);
     if (hv) dev->DeleteMatrix(hv);
     if (hp) dev->DeleteMatrix(hp);
-    for (auto* t : tex)
-        if (t) t->Release();
-    for (auto* s : surf)
-        if (s) s->Release();
-    for (auto* l : lights)
-        if (l) l->Release();
-    if (mat) mat->Release();
-    if (vp) vp->Release();
-    if (dev) dev->Release();
-    if (d3d) d3d->Release();
 }
 
 // ---------------------------------------------------------------- the ddraw.dll in use
@@ -1904,6 +1905,10 @@ std::string DdrawIdentity() {
 }
 
 LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_CLOSE) {  // (Alt+F4: as Q; the window stays until the results are out)
+        g_quit = g_skip = true;
+        return 0;
+    }
     if (m == WM_SETCURSOR) {
         SetCursor(nullptr);
         return TRUE;
@@ -1925,8 +1930,8 @@ void ParseArgs(const char* cmd) {
     for (size_t i = 0; i < a.size(); i++) {
         const bool more = i + 1 < a.size();
         if (a[i] == "-s" && more) g_set.seconds = std::max(1.0, atof(a[++i].c_str()));
-        else if (a[i] == "-w" && more) g_set.w = atoi(a[++i].c_str());
-        else if (a[i] == "-h" && more) g_set.h = atoi(a[++i].c_str());
+        else if (a[i] == "-w" && more) g_set.w = std::clamp(atoi(a[++i].c_str()), 320, 16384);
+        else if (a[i] == "-h" && more) g_set.h = std::clamp(atoi(a[++i].c_str()), 200, 16384);
         else if (a[i] == "-bpp" && more) g_set.bpp = atoi(a[++i].c_str()) == 32 ? 32 : 16;
         else if (a[i] == "-vsync") g_set.vsync = true;
         else if (a[i] == "-repeat" && more) g_set.repeat = std::clamp(atoi(a[++i].c_str()), 1, 20);
@@ -1936,7 +1941,7 @@ void ParseArgs(const char* cmd) {
             while (at <= list.size()) {
                 const size_t comma = list.find(',', at);
                 const std::string one = list.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
-                if (!one.empty()) g_set.only.push_back(one);
+                if (!one.empty()) g_set.only.push_back({one});
                 if (comma == std::string::npos) break;
                 at = comma + 1;
             }
@@ -1987,6 +1992,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
         TestD3D6(17, true);
     }
     PrintResults();
+    for (const Only& o : g_set.only)
+        if (!o.known && !g_quit) Out("-only %s: no test has this name", o.name.c_str());
     Out("");
 
     ShowWindow(g_hwnd, SW_HIDE);
